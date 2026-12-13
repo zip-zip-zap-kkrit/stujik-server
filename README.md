@@ -36,6 +36,11 @@ START_SCHEDULE_PARSER=0 .venv/bin/uvicorn server:app --reload
 
 Документация API: `http://127.0.0.1:8000/docs`
 
+Запускайте API в один worker: запись в дневные SQLite и rate limit
+рассчитаны на один процесс. При `--workers 2+` возможны
+`database is locked` и независимые счётчики лимитов. Фоновый парсер
+защищён от второго экземпляра файлом `databases/.parser.lock`.
+
 ## Обработка PDF
 
 - заглушки вида `_______` и `_______ _____` удаляются;

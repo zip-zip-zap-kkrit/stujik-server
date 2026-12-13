@@ -209,7 +209,7 @@
             const dStr = formatDate(selectedDate);
             
             try {
-                const url = `${API_BASE}/lessonsByGroup/${dStr}/${encodeURIComponent(currentGroup)}`;
+                const url = `${API_BASE}/getLessonByGroup/${encodeURIComponent(currentGroup)}?date=${dStr}`;
                 const res = await fetch(url);
                 const data = await res.json();
 

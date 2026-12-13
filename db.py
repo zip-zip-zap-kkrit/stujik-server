@@ -21,6 +21,11 @@ from datetime import date as Date
 from pathlib import Path
 from typing import Iterable, Iterator
 
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows
+    fcntl = None
+
 logger = logging.getLogger("db")
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -315,6 +320,30 @@ def connect(
 # ---------------------------------------------------------------------------
 
 
+@contextmanager
+def _write_lock(path: Path) -> Iterator[None]:
+    """Эксклюзивная блокировка файла базы между процессами.
+
+    Писатели берут ``flock`` на ``databases/YYYY-MM-DD.db.lock``, поэтому
+    парсер и любой другой процесс не пишут в одну базу одновременно.
+    На Windows (нет ``fcntl``) блокировка не применяется — там остаётся
+    только ``busy_timeout`` SQLite.
+    """
+    if fcntl is None:
+        yield
+        return
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = path.with_name(f"{path.name}.lock")
+    handle = open(lock_path, "w")
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
+    finally:
+        fcntl.flock(handle, fcntl.LOCK_UN)
+        handle.close()
+
+
 def init_db(db_path: str | Path) -> None:
     """Создаёт схему в указанном файле базы (если её ещё нет)."""
     path = Path(db_path)
@@ -378,7 +407,9 @@ def save_entries(
         raise ValueError("Все записи должны относиться к одной дате")
 
     if not path.is_file():
-        init_db(path)
+        with _write_lock(path):
+            if not path.is_file():
+                init_db(path)
 
     rows: dict[tuple[str, str, int], tuple] = {}
     skipped = 0
@@ -432,21 +463,22 @@ def save_entries(
         path,
     )
 
-    with connect(path) as connection:
-        connection.execute(
-            "DELETE FROM schedule_entries WHERE date = ?",
-            (day,),
-        )
-        connection.executemany(
-            """
-            INSERT INTO schedule_entries (
-                date, `group`, lessonNumber,
-                subject, teacher, room, DO
+    with _write_lock(path):
+        with connect(path) as connection:
+            connection.execute(
+                "DELETE FROM schedule_entries WHERE date = ?",
+                (day,),
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            """,
-            list(rows.values()),
-        )
+            connection.executemany(
+                """
+                INSERT INTO schedule_entries (
+                    date, `group`, lessonNumber,
+                    subject, teacher, room, DO
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                list(rows.values()),
+            )
 
     logger.info("Записи успешно сохранены")
     return len(rows)

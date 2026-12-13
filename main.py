@@ -4,6 +4,11 @@ import time
 import json
 import os
 
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows
+    fcntl = None
+
 from downloader import list_pdfs, download_pdf
 from db import database_path, init_db, save_entries
 from telenotifications import send_message
@@ -22,6 +27,27 @@ logging.basicConfig(
 )
 
 INDEX_FILE = os.path.join(BASE_DIR, "processed_files.json")
+PARSER_LOCK_FILE = os.path.join(BASE_DIR, "databases", ".parser.lock")
+
+
+def acquire_parser_lock():
+    """Не даёт двум экземплярам парсера писать базы одновременно.
+
+    Возвращает открытый файл блокировки или ``None``, если блокировку уже
+    держит другой процесс. На Windows (нет ``fcntl``) не блокирует.
+    """
+    if fcntl is None:
+        return None
+
+    os.makedirs(os.path.dirname(PARSER_LOCK_FILE), exist_ok=True)
+    handle = open(PARSER_LOCK_FILE, "w")
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        handle.close()
+        return None
+    return handle
+
 
 def load_index():
     if not os.path.exists(INDEX_FILE):
@@ -85,6 +111,13 @@ def main():
 
 
 if __name__ == "__main__":
+    parser_lock = acquire_parser_lock()
+    if fcntl is not None and parser_lock is None:
+        logging.warning(
+            "Парсер уже запущен в другом процессе — этот экземпляр выходит"
+        )
+        raise SystemExit(0)
+
     today = date.today()
     print(today)
     send_message(f"Начал работу \n\n{today}")

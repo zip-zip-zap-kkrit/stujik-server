@@ -13,10 +13,12 @@ import os
 import shutil
 import sqlite3
 import tempfile
+import threading
 import unittest
 from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
+from urllib.parse import quote
 
 # Отключаем автозапуск парсера до импорта server.
 os.environ["START_SCHEDULE_PARSER"] = "0"
@@ -28,6 +30,7 @@ os.environ["TOKENS_DB"] = str(Path(_TEST_TOKENS_DIR) / "tokens.db")
 from fastapi.testclient import TestClient  # noqa: E402
 
 import db  # noqa: E402
+import server  # noqa: E402
 from db import ScheduleEntry, clean_subject, database_path, normalize_date  # noqa: E402
 from pdfparser import parse_pdf  # noqa: E402
 from server import app  # noqa: E402
@@ -274,6 +277,18 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual(response.json()["date"], "2026-09-30")
 
+    def test_teacher_name_with_space_is_accepted(self) -> None:
+        # Вместо двойного дефиса сервер принимает обычный пробел (%20).
+        response = self.client.get(
+            "/getLessonByTeacher/" + quote("Кетрова А.А.")
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["teacher"], "Кетрова А.А.")
+
+    def test_teacher_name_too_long_returns_400(self) -> None:
+        response = self.client.get("/getLessonByTeacher/" + quote("А" * 201))
+        self.assertEqual(response.status_code, 400, response.text)
+
     def test_readable_lesson_by_room(self) -> None:
         response = self.client.get(f"/getLessonByRoom/209?date={DATE}")
         self.assertEqual(response.status_code, 200, response.text)
@@ -350,6 +365,28 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual(response.json()["total"], 0)
 
+    def test_send_all_with_empty_or_missing_title_and_body(self) -> None:
+        with closing(sqlite3.connect(os.environ["TOKENS_DB"])) as connection:
+            connection.execute("DELETE FROM device_tokens")
+            connection.commit()
+
+        # Пустые строки и вовсе отсутствующие поля не должны ломать отправку:
+        # Pydantic подставляет значения по умолчанию, а пустые строки
+        # доходят до send_all как есть. Устройств нет — ответ нулевой.
+        payloads = ({}, {"title": "", "body": ""})
+        for payload in payloads:
+            with self.subTest(payload=payload):
+                response = self.client.post(
+                    "/send_all",
+                    json=payload,
+                    headers=ADMIN_HEADERS,
+                )
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual(
+                    response.json(),
+                    {"success": 0, "failed": 0, "total": 0},
+                )
+
     def test_send_all_requires_admin_key(self) -> None:
         response = self.client.post("/send_all", json={"title": "x", "body": "y"})
         self.assertEqual(response.status_code, 401)
@@ -416,6 +453,10 @@ class ApiTest(unittest.TestCase):
         response = self.client.get(f"/getLessonByRoom/НЕТ-ТАКОГО-КАБИНЕТА")
         self.assertEqual(response.status_code, 400)
 
+    def test_empty_room_returns_400(self) -> None:
+        response = self.client.get("/getLessonByRoom/")
+        self.assertEqual(response.status_code, 400, response.text)
+
     def test_register_is_idempotent(self) -> None:
         token = "test-device-token-1234567890"
         for _ in range(2):
@@ -455,10 +496,29 @@ class ApiTest(unittest.TestCase):
         )
         self.assertEqual(response.status_code, 422)
 
+    def test_register_rejects_wrong_key(self) -> None:
+        response = self.client.post(
+            "/register",
+            json={"token": "test-device-token-1234567891"},
+            headers={"X-API-Key": "wrong-register-key"},
+        )
+        self.assertEqual(response.status_code, 401)
+
+    def test_register_without_key_when_not_configured(self) -> None:
+        # REGISTER_API_KEY не задан — регистрация открыта без заголовка.
+        with patch.object(server, "REGISTER_API_KEY", ""):
+            response = self.client.post(
+                "/register",
+                json={"token": "test-device-token-1234567892"},
+            )
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json(), {"status": "ok"})
+
     def test_webapp_uses_canonical_api_route(self) -> None:
         response = self.client.get("/webapp")
         self.assertEqual(response.status_code, 200)
-        self.assertIn("/lessonsByGroup/", response.text)
+        self.assertIn("/getLessonByGroup/", response.text)
+        self.assertNotIn("/lessonsByGroup/", response.text)
         self.assertIn("encodeURIComponent(currentGroup)", response.text)
 
 
@@ -577,6 +637,49 @@ class DatabaseTest(unittest.TestCase):
                     ScheduleEntry(None, "2026-10-02", GROUP, 1, "B", "", "", False),
                 ],
             )
+
+    def test_concurrent_save_entries_is_serialized(self) -> None:
+        path = database_path(DATE)
+        db.init_db(path)
+
+        first = [
+            ScheduleEntry(None, DATE, GROUP, number, "Математика", "", "101", False)
+            for number in range(1, 6)
+        ]
+        second = [
+            ScheduleEntry(None, DATE, "9ИС-1.24", number, "Физика", "", "102", False)
+            for number in range(1, 4)
+        ]
+
+        errors: list[BaseException] = []
+        barrier = threading.Barrier(2)
+
+        def worker(entries: list[ScheduleEntry]) -> None:
+            try:
+                barrier.wait(timeout=5)
+                db.save_entries(path, entries)
+            except BaseException as exc:  # noqa: BLE001 - фиксируем любую ошибку
+                errors.append(exc)
+
+        threads = [
+            threading.Thread(target=worker, args=(first,)),
+            threading.Thread(target=worker, args=(second,)),
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+
+        self.assertEqual(errors, [])
+
+        # save_entries перезаписывает весь день целиком, поэтому после гонки
+        # должен остаться ровно один набор — без смеси и без пустой базы.
+        group_lessons = db.load_schedule(GROUP, DATE)
+        other_lessons = db.load_schedule("9ИС-1.24", DATE)
+
+        first_won = len(group_lessons) == 5 and not other_lessons
+        second_won = len(other_lessons) == 3 and not group_lessons
+        self.assertTrue(first_won or second_won, (group_lessons, other_lessons))
 
     def test_date_validation_blocks_path_traversal(self) -> None:
         for value in ("../../tokens", "2026-10-01/../../tokens", ""):
